@@ -6,7 +6,7 @@
 
 编译标准为 C++17。Jazzy 的 `rclcpp` 不能再用 C++14 编译。
 
-![FAST-LIO-SAM 运行效果](docs/fast_lio_sam_readme.gif)
+![FAST-LIO-SAM 运行效果](doc/results/fast_lio_sam.gif)
 
 ## Installation
 
