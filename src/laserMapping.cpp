@@ -1127,6 +1127,7 @@ public:
         this->declare_parameter<float>("surrounding_map.surroundingKeyframeDensity", 1.0);
         this->declare_parameter<float>("surrounding_map.surroundingKeyframeSearchRadius", 50.0);
         this->declare_parameter<bool>("factor_graph.factor_graph_en", false);
+        this->declare_parameter<double>("factor_graph.odom_cov_scale", 1.0);
         this->declare_parameter<bool>("lc.loopClosureEnableFlag", false);
         this->declare_parameter<float>("lc.loopClosureFrequency", 1.0);
         this->declare_parameter<int>("lc.surroundingKeyframeSize", 50);
@@ -1194,6 +1195,12 @@ public:
         this->get_parameter_or<float>("surrounding_map.surroundingKeyframeDensity", surroundingKeyframeDensity, 1.0);
         this->get_parameter_or<float>("surrounding_map.surroundingKeyframeSearchRadius", surroundingKeyframeSearchRadius, 50.0);
         this->get_parameter_or<bool>("factor_graph.factor_graph_en", factor_graph_en, false);
+        this->get_parameter_or<double>("factor_graph.odom_cov_scale", odom_cov_scale_, 1.0);
+        if (odom_cov_scale_ <= 0.0) {
+            RCLCPP_WARN(this->get_logger(),
+                "factor_graph.odom_cov_scale must be > 0, got %f; using 1.0", odom_cov_scale_);
+            odom_cov_scale_ = 1.0;
+        }
         this->get_parameter_or<bool>("lc.loopClosureEnableFlag", loopClosureEnableFlag, false);
         this->get_parameter_or<float>("lc.loopClosureFrequency", loopClosureFrequency, 1.0);
         this->get_parameter_or<int>("lc.surroundingKeyframeSize", surroundingKeyframeSize, 50);
@@ -1504,6 +1511,41 @@ private:
 
 // 和图优化有关的函数
 private:
+    // FAST-LIO2 的 P 中位置误差在世界系、旋转误差在机体系。
+    // GTSAM Pose3 切空间是右扰动，顺序 (rx, ry, rz, x, y, z)，位置分量在机体系。
+    Eigen::Matrix<double, 6, 6> currentPoseCovarianceGtsam() const
+    {
+        const auto covariance = kf.get_P();
+        const Eigen::Matrix3d rotation = state_point.rot.matrix();
+        const Eigen::Matrix3d position_block = covariance.block<3, 3>(0, 0);
+        const Eigen::Matrix3d position_rotation = covariance.block<3, 3>(0, 3);
+        const Eigen::Matrix3d rotation_position = covariance.block<3, 3>(3, 0);
+        const Eigen::Matrix3d rotation_block = covariance.block<3, 3>(3, 3);
+
+        Eigen::Matrix<double, 6, 6> pose_covariance;
+        pose_covariance.block<3, 3>(0, 0) = rotation_block;
+        pose_covariance.block<3, 3>(0, 3) = rotation_position * rotation;
+        pose_covariance.block<3, 3>(3, 0) = rotation.transpose() * position_rotation;
+        pose_covariance.block<3, 3>(3, 3) = rotation.transpose() * position_block * rotation;
+        return pose_covariance;
+    }
+
+    Eigen::Matrix<double, 6, 6> regularizePoseCovariance(
+        const Eigen::Matrix<double, 6, 6> &covariance) const
+    {
+        const Eigen::Matrix<double, 6, 6> symmetric =
+            0.5 * (covariance + covariance.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> solver(symmetric);
+        Eigen::Matrix<double, 6, 1> eigenvalues = solver.eigenvalues();
+        for (int i = 0; i < eigenvalues.size(); ++i) {
+            if (eigenvalues(i) < 1e-8) {
+                eigenvalues(i) = 1e-8;
+            }
+        }
+        return solver.eigenvectors() * eigenvalues.asDiagonal() *
+               solver.eigenvectors().transpose();
+    }
+
     //添加激光里程计因子
     void add_odom_factor()
     {
@@ -1517,14 +1559,26 @@ private:
         }
         else
         {
-            // 添加激光里程计因子
-            gtsam::noiseModel::Diagonal::shared_ptr odometryNoise = gtsam::noiseModel::Diagonal::Variances((gtsam::Vector(6) << 1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4).finished());
             gtsam::Pose3 prevPose = pclPointTogtsamPose3(cloudKeyPoses6D->points.back());
             gtsam::Pose3 currPose = trans2gtsamPose(transformTobeMapped);
-            // 参数：前一帧id，当前帧id，前一帧位姿，当前帧位姿，噪声协方差
-            gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(cloudKeyPoses3D->size() - 1, cloudKeyPoses3D->size(), prevPose.between(currPose), odometryNoise));
-            // 节点设置初始值
-            initialEstimate.insert(cloudKeyPoses3D->size(), currPose); 
+            gtsam::Matrix66 jacobian_prev;
+            gtsam::Matrix66 jacobian_curr;
+            const gtsam::Pose3 relative_pose = prevPose.between(currPose, jacobian_prev, jacobian_curr);
+            const Eigen::Matrix<double, 6, 6> covariance_curr = currentPoseCovarianceGtsam();
+            const Eigen::Matrix<double, 6, 6> covariance_rel = regularizePoseCovariance(
+                odom_cov_scale_ * (
+                    jacobian_prev * last_kf_pose_cov_ * jacobian_prev.transpose() +
+                    jacobian_curr * covariance_curr * jacobian_curr.transpose()));
+            const auto odometryNoise = gtsam::noiseModel::Gaussian::Covariance(covariance_rel);
+            gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(
+                cloudKeyPoses3D->size() - 1, cloudKeyPoses3D->size(), relative_pose, odometryNoise));
+            initialEstimate.insert(cloudKeyPoses3D->size(), currPose);
+            RCLCPP_DEBUG(
+                this->get_logger(),
+                "odom factor keyframe %zu cov diag [%.3e %.3e %.3e %.3e %.3e %.3e]",
+                cloudKeyPoses3D->size(),
+                covariance_rel(0, 0), covariance_rel(1, 1), covariance_rel(2, 2),
+                covariance_rel(3, 3), covariance_rel(4, 4), covariance_rel(5, 5));
         }
     }
 
@@ -1569,6 +1623,8 @@ private:
         // RCLCPP_INFO(this->get_logger(), "Save keyframe...");
         // 添加激光里程计因子
         add_odom_factor();
+        // 保存 FAST-LIO2 当前位姿协方差，供下一条里程计边使用。不使用 ISAM2 边缘协方差。
+        last_kf_pose_cov_ = currentPoseCovarianceGtsam();
         // 添加闭环因子
         add_loop_factor();
         
@@ -1814,6 +1870,8 @@ private:
 
 // 和图优化有关的参数
 private:
+    Eigen::Matrix<double, 6, 6> last_kf_pose_cov_ = Eigen::Matrix<double, 6, 6>::Identity();
+    double odom_cov_scale_ = 1.0;
 
 
 private:

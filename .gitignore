@@ -8,3 +8,6 @@ Log/*.pdf
 .vscode/c_cpp_properties.json
 .vscode/settings.json
 PCD/*.pcd
+data/**/*.bag
+data/**/*.mcap
+data/**/metadata.yaml
