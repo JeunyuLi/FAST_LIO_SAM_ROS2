@@ -6,6 +6,8 @@
 
 编译标准为 C++17。Jazzy 的 `rclcpp` 不能再用 C++14 编译。
 
+![FAST-LIO-SAM 运行效果](docs/fast_lio_sam_readme.gif)
+
 ## Installation
 
 1. 安装基础依赖。Ubuntu 24.04 不要使用 `ppa:borglab/gtsam-release-4.1`，这个 PPA 没有 noble 源。GTSAM 直接安装 Jazzy 仓库中的包：
