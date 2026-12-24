@@ -25,8 +25,13 @@
   <depend>sensor_msgs</depend>
   <depend>common_interfaces</depend>
   <depend>tf2</depend>
+  <depend>tf2_eigen</depend>
   <depend>pcl_ros</depend>
   <depend>pcl_conversions</depend>
+  <depend>cv_bridge</depend>
+  <depend>image_transport</depend>
+  <depend>compressed_image_transport</depend>
+  <depend>gtsam</depend>
   <depend>livox_ros_driver2</depend>
 
   <exec_depend>rosidl_default_runtime</exec_depend>

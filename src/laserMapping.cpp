@@ -39,6 +39,10 @@
 #include <fstream>
 #include <csignal>
 #include <chrono>
+#include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <map>
 #include <unistd.h>
 #include <Python.h>
 #include <so3_math.h>
@@ -104,7 +108,6 @@ gtsam::Values initialEstimate;
 gtsam::Values optimizedEstimate;
 gtsam::ISAM2 *isam;
 gtsam::Values isamCurrentEstimate;
-Eigen::MatrixXd poseCovariance;
 // 选定关键帧时的阈值
 float surroundingkeyframeAddingDistThreshold;  //  判断是否为关键帧的距离阈值
 float surroundingkeyframeAddingAngleThreshold; //  判断是否为关键帧的角度阈值
@@ -150,6 +153,10 @@ condition_variable sig_buffer;
 
 string root_dir = ROOT_DIR;
 string map_file_path, lid_topic, imu_topic;
+string map_frame = "map";
+string odom_frame = "odom";
+string base_frame = "base_link";
+double map_leaf_size = 0.1;
 
 double res_mean_last = 0.05, total_residual = 0.0;
 double last_timestamp_lidar = 0, last_timestamp_imu = -1.0;
@@ -159,7 +166,8 @@ double cube_len = 0, HALF_FOV_COS = 0, FOV_DEG = 0, total_distance = 0, lidar_en
 int    effct_feat_num = 0, time_log_counter = 0, scan_count = 0, publish_count = 0;
 int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudValidNum = 0, pcd_save_interval = -1, pcd_index = 0;
 bool   point_selected_surf[100000] = {0};
-bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
+bool   lidar_pushed, flg_first_scan = true, flg_EKF_inited;
+std::atomic<bool> flg_exit{false};
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
 bool    is_first_lidar = true;
 
@@ -169,7 +177,64 @@ vector<PointVector>  Nearest_Points;
 vector<double>       extrinT(3, 0.0);
 vector<double>       extrinR(9, 0.0);
 deque<double>                     time_buffer;
+deque<double>                     arrival_buffer;   // steady_clock 到达时刻，与 time_buffer 同步出入队
 deque<PointCloudXYZI::Ptr>        lidar_buffer;
+
+/*** Timing log (baseline / multi-thread comparison) ***/
+bool   timing_log_en = true;
+FILE  *timing_frontend_fp = nullptr, *timing_backend_fp = nullptr, *timing_loop_fp = nullptr;
+double current_scan_arrival = 0.0;      // 当前正在处理的这帧点云的到达时刻
+int    current_is_keyframe = 0;
+
+struct KeyFrame
+{
+    int id = 0;
+    double time = 0.0;
+    gtsam::Pose3 pose_odom;
+    Eigen::Matrix<double, 6, 6> cov = Eigen::Matrix<double, 6, 6>::Identity();
+    PointCloudXYZI::Ptr cloud;
+    Eigen::Isometry3d T_b_lidar = Eigen::Isometry3d::Identity();
+    double t_enqueue = 0.0;
+};
+
+std::deque<KeyFrame> keyframe_queue;
+std::mutex mtx_kf_queue;
+std::condition_variable cv_backend;
+
+std::vector<Eigen::Isometry3d> keyframe_T_b_lidar;
+std::vector<gtsam::Pose3> keyframe_pose_odom;
+
+gtsam::Pose3 T_map_odom;
+std::mutex mtx_map_odom;
+std::atomic<double> frontend_latest_stamp{0.0};
+
+std::atomic<bool> pcd_saving{false};
+std::thread pcd_save_thread;
+
+inline double steady_now_sec()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void open_timing_logs()
+{
+    if (!timing_log_en) return;
+    string dir = root_dir + "/Log/";
+    timing_frontend_fp = fopen((dir + "timing_frontend.csv").c_str(), "w");
+    timing_backend_fp  = fopen((dir + "timing_backend.csv").c_str(), "w");
+    timing_loop_fp     = fopen((dir + "timing_loop.csv").c_str(), "w");
+    if (timing_frontend_fp) fprintf(timing_frontend_fp, "lidar_time,frontend_ms,latency_ms,is_keyframe,backend_in_frontend_ms,odom_x,odom_y,odom_z\n");
+    if (timing_backend_fp)  fprintf(timing_backend_fp,  "kf_id,queue_wait_ms,optimize_ms,marginal_cov_ms,loop_added\n");
+    if (timing_loop_fp)     fprintf(timing_loop_fp,     "kf_cur,kf_pre,icp_ms,success\n");
+}
+
+void close_timing_logs()
+{
+    if (timing_frontend_fp) { fclose(timing_frontend_fp); timing_frontend_fp = nullptr; }
+    if (timing_backend_fp)  { fclose(timing_backend_fp);  timing_backend_fp  = nullptr; }
+    if (timing_loop_fp)     { fclose(timing_loop_fp);     timing_loop_fp     = nullptr; }
+}
+
 deque<sensor_msgs::msg::Imu::ConstSharedPtr> imu_buffer;
 
 PointCloudXYZI::Ptr featsFromMap(new PointCloudXYZI());
@@ -277,11 +342,29 @@ bool recontructKdTree = false;
 int updateKdtreeCount = 0 ;        //  每100次更新一次
 bool visulize_IkdtreeMap = false;            //  visual iktree submap
 
+// 退出时写出最终关键帧位姿（基线版本：cloudKeyPoses6D 即最终结果）
+void write_keyframes_csv()
+{
+    if (!timing_log_en) return;
+    string path = root_dir + "/Log/keyframes.csv";
+    FILE *fp_kf = fopen(path.c_str(), "w");
+    if (!fp_kf) return;
+    fprintf(fp_kf, "id,time,x,y,z,roll,pitch,yaw\n");
+    for (size_t i = 0; i < cloudKeyPoses6D->points.size(); ++i)
+    {
+        const PointTypePose &p = cloudKeyPoses6D->points[i];
+        fprintf(fp_kf, "%zu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", i, p.time, p.x, p.y, p.z, p.roll, p.pitch, p.yaw);
+    }
+    fclose(fp_kf);
+}
+
+
 void SigHandle(int sig)
 {
     flg_exit = true;
     std::cout << "catch sig %d" << sig << std::endl;
     sig_buffer.notify_all();
+    cv_backend.notify_all();
     rclcpp::shutdown();
 }
 
@@ -424,6 +507,8 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg)
     {
         std::cerr << "lidar loop back, clear buffer" << std::endl;
         lidar_buffer.clear();
+        time_buffer.clear();
+        arrival_buffer.clear();
     }
     if (is_first_lidar)
     {
@@ -434,6 +519,7 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg)
     p_pre->process(msg, ptr);
     lidar_buffer.push_back(ptr);
     time_buffer.push_back(cur_time);
+    arrival_buffer.push_back(steady_now_sec());
     last_timestamp_lidar = cur_time;
     s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
     mtx_buffer.unlock();
@@ -452,6 +538,8 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
     {
         std::cerr << "lidar loop back, clear buffer" << std::endl;
         lidar_buffer.clear();
+        time_buffer.clear();
+        arrival_buffer.clear();
     }
     if(is_first_lidar)
     {
@@ -475,6 +563,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
     p_pre->process(msg, ptr);
     lidar_buffer.push_back(ptr);
     time_buffer.push_back(last_timestamp_lidar);
+    arrival_buffer.push_back(steady_now_sec());
     
     s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
     mtx_buffer.unlock();
@@ -564,6 +653,11 @@ bool sync_packages(MeasureGroup &meas)
 
     lidar_buffer.pop_front();
     time_buffer.pop_front();
+    if (!arrival_buffer.empty())
+    {
+        current_scan_arrival = arrival_buffer.front();
+        arrival_buffer.pop_front();
+    }
     lidar_pushed = false;
     return true;
 }
@@ -619,7 +713,6 @@ void map_incremental()
 }
 
 PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI());
-PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
 void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull)
 {
     if(scan_pub_en)
@@ -639,39 +732,9 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
         pcl::toROSMsg(*laserCloudWorld, laserCloudmsg);
         // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
         laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
-        laserCloudmsg.header.frame_id = "camera_init";
+        laserCloudmsg.header.frame_id = odom_frame;
         pubLaserCloudFull->publish(laserCloudmsg);
         publish_count -= PUBFRAME_PERIOD;
-    }
-
-    /**************** save map ****************/
-    /* 1. make sure you have enough memories
-    /* 2. noted that pcd save will influence the real-time performences **/
-    if (pcd_save_en)
-    {
-        int size = feats_undistort->points.size();
-        PointCloudXYZI::Ptr laserCloudWorld( \
-                        new PointCloudXYZI(size, 1));
-
-        for (int i = 0; i < size; i++)
-        {
-            RGBpointBodyToWorld(&feats_undistort->points[i], \
-                                &laserCloudWorld->points[i]);
-        }
-        *pcl_wait_save += *laserCloudWorld;
-
-        static int scan_wait_num = 0;
-        scan_wait_num ++;
-        if (pcl_wait_save->size() > 0 && pcd_save_interval > 0  && scan_wait_num >= pcd_save_interval)
-        {
-            pcd_index ++;
-            string all_points_dir(string(string(ROOT_DIR) + "PCD/scans_") + to_string(pcd_index) + string(".pcd"));
-            pcl::PCDWriter pcd_writer;
-            cout << "current scan saved to /PCD/" << all_points_dir << endl;
-            pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
-            pcl_wait_save->clear();
-            scan_wait_num = 0;
-        }
     }
 }
 
@@ -689,7 +752,7 @@ void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shared
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
     pcl::toROSMsg(*laserCloudIMUBody, laserCloudmsg);
     laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
-    laserCloudmsg.header.frame_id = "body";
+    laserCloudmsg.header.frame_id = base_frame;
     pubLaserCloudFull_body->publish(laserCloudmsg);
     publish_count -= PUBFRAME_PERIOD;
 }
@@ -706,7 +769,7 @@ void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shar
     sensor_msgs::msg::PointCloud2 laserCloudFullRes3;
     pcl::toROSMsg(*laserCloudWorld, laserCloudFullRes3);
     laserCloudFullRes3.header.stamp = get_ros_time(lidar_end_time);
-    laserCloudFullRes3.header.frame_id = "camera_init";
+    laserCloudFullRes3.header.frame_id = odom_frame;
     pubLaserCloudEffect->publish(laserCloudFullRes3);
 }
 
@@ -728,20 +791,8 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
     pcl::toROSMsg(*pcl_wait_pub, laserCloudmsg);
     // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
     laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
-    laserCloudmsg.header.frame_id = "camera_init";
+    laserCloudmsg.header.frame_id = odom_frame;
     pubLaserCloudMap->publish(laserCloudmsg);
-
-    // sensor_msgs::msg::PointCloud2 laserCloudMap;
-    // pcl::toROSMsg(*featsFromMap, laserCloudMap);
-    // laserCloudMap.header.stamp = get_ros_time(lidar_end_time);
-    // laserCloudMap.header.frame_id = "camera_init";
-    // pubLaserCloudMap->publish(laserCloudMap);
-}
-
-void save_to_pcd()
-{
-    pcl::PCDWriter pcd_writer;
-    pcd_writer.writeBinary(map_file_path, *pcl_wait_pub);
 }
 
 template<typename T>
@@ -759,8 +810,8 @@ void set_posestamp(T & out)
 
 void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped, std::unique_ptr<tf2_ros::TransformBroadcaster> & tf_br)
 {
-    odomAftMapped.header.frame_id = "camera_init";
-    odomAftMapped.child_frame_id = "body";
+    odomAftMapped.header.frame_id = odom_frame;
+    odomAftMapped.child_frame_id = base_frame;
     odomAftMapped.header.stamp = get_ros_time(lidar_end_time);
     set_posestamp(odomAftMapped.pose);
     pubOdomAftMapped->publish(odomAftMapped);
@@ -777,9 +828,9 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
     }
 
     geometry_msgs::msg::TransformStamped trans;
-    trans.header.frame_id = "camera_init";
+    trans.header.frame_id = odom_frame;
     trans.header.stamp = odomAftMapped.header.stamp;
-    trans.child_frame_id = "body";
+    trans.child_frame_id = base_frame;
     trans.transform.translation.x = odomAftMapped.pose.pose.position.x;
     trans.transform.translation.y = odomAftMapped.pose.pose.position.y;
     trans.transform.translation.z = odomAftMapped.pose.pose.position.z;
@@ -794,7 +845,7 @@ void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath)
 {
     set_posestamp(msg_body_pose);
     msg_body_pose.header.stamp = get_ros_time(lidar_end_time); // ros::Time().fromSec(lidar_end_time);
-    msg_body_pose.header.frame_id = "camera_init";
+    msg_body_pose.header.frame_id = odom_frame;
 
     /*** if path is too large, the rvis will crash ***/
     static int jjj = 0;
@@ -806,22 +857,17 @@ void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath)
     }
 }
 
-void publish_sam_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubSamPath)
+void publish_sam_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubSamPath, double stamp)
 {
-    set_posestamp(msg_body_pose);
-
-
     /*** if path is too large, the rvis will crash ***/
     static int kkk = 0;
     kkk++;
     if (kkk % 10 == 0) 
     {
-        sam_path.header.stamp = get_ros_time(lidar_end_time); // ros::Time().fromSec(lidar_end_time);
-        sam_path.header.frame_id = "camera_init";
+        sam_path.header.stamp = get_ros_time(stamp);
+        sam_path.header.frame_id = map_frame;
         pubSamPath->publish(sam_path);
     }
-
-
 }
 
 void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data)
@@ -953,7 +999,7 @@ float pointDistance(PointType p1, PointType p2)
 
 void updateSamPath(const PointTypePose &pose_in)
 {
-    string odometryFrame = "camera_init";
+    string odometryFrame = map_frame;
 
     // 创建 PoseStamped消息
     geometry_msgs::msg::PoseStamped pose_stamped;
@@ -1141,6 +1187,11 @@ public:
         this->declare_parameter<float>("visualize.globalMapVisualizationLeafSize", 1.0);
         this->declare_parameter<bool>("iktree.visulize_IkdtreeMap", false);
         this->declare_parameter<bool>("iktree.recontructKdTree", false);
+        this->declare_parameter<bool>("timing_log_en", true);
+        this->declare_parameter<string>("common.map_frame", "map");
+        this->declare_parameter<string>("common.odom_frame", "odom");
+        this->declare_parameter<string>("common.base_frame", "base_link");
+        this->declare_parameter<double>("pcd_save.map_leaf_size", 0.1);
 
 
         this->get_parameter_or<bool>("publish.path_en", path_en, true);
@@ -1156,6 +1207,10 @@ public:
         this->get_parameter_or<string>("common.imu_topic", imu_topic,"/livox/imu");
         this->get_parameter_or<bool>("common.time_sync_en", time_sync_en, false);
         this->get_parameter_or<double>("common.time_offset_lidar_to_imu", time_diff_lidar_to_imu, 0.0);
+        this->get_parameter_or<string>("common.map_frame", map_frame, "map");
+        this->get_parameter_or<string>("common.odom_frame", odom_frame, "odom");
+        this->get_parameter_or<string>("common.base_frame", base_frame, "base_link");
+        this->get_parameter_or<double>("pcd_save.map_leaf_size", map_leaf_size, 0.1);
         this->get_parameter_or<double>("filter_size_corner",filter_size_corner_min,0.5);
         this->get_parameter_or<double>("filter_size_surf",filter_size_surf_min,0.5);
         this->get_parameter_or<double>("filter_size_map",filter_size_map_min,0.5);
@@ -1214,9 +1269,16 @@ public:
         this->get_parameter_or<float>("visualize.globalMapVisualizationLeafSize", globalMapVisualizationLeafSize, 1.0);
         this->get_parameter_or<bool>("iktree.visulize_IkdtreeMap", visulize_IkdtreeMap, false);
         this->get_parameter_or<bool>("iktree.recontructKdTree", recontructKdTree, false);
+        this->get_parameter_or<bool>("timing_log_en", timing_log_en, true);
+        open_timing_logs();
+        if (recontructKdTree) {
+            RCLCPP_WARN(this->get_logger(),
+                "iktree.recontructKdTree is ignored: the frontend odometry is no longer corrected by the backend.");
+        }
 
         path.header.stamp = this->get_clock()->now();
-        path.header.frame_id ="camera_init";
+        path.header.frame_id = odom_frame;
+        sam_path.header.frame_id = map_frame;
 
         downSizeFilterCorner.setLeafSize(mappingCornerLeafSize, mappingCornerLeafSize, mappingCornerLeafSize);
         // downSizeFilterSurf.setLeafSize(mappingSurfLeafSize, mappingSurfLeafSize, mappingSurfLeafSize);
@@ -1289,48 +1351,54 @@ public:
         pubPath_ = this->create_publisher<nav_msgs::msg::Path>("/path", 20);
         pubSamPath_ = this->create_publisher<nav_msgs::msg::Path>("/sam_path", 20);
         tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
-
-        //------------------------------------------------------------------------------------------------------
-        auto period_ms = std::chrono::milliseconds(static_cast<int64_t>(1000.0 / 100.0));
-        timer_ = rclcpp::create_timer(this, this->get_clock(), period_ms, std::bind(&LaserMappingNode::timer_callback, this));
-
-        auto map_period_ms = std::chrono::milliseconds(static_cast<int64_t>(1000.0));
-        map_pub_timer_ = rclcpp::create_timer(this, this->get_clock(), map_period_ms, std::bind(&LaserMappingNode::map_publish_callback, this));
+        tf_map_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
         map_save_srv_ = this->create_service<std_srvs::srv::Trigger>("map_save", std::bind(&LaserMappingNode::map_save_callback, this, std::placeholders::_1, std::placeholders::_2));
 
-        // 回环检测定时器
-        if (loopClosureEnableFlag) {
-            auto loop_period = std::chrono::duration<double>(1.0 / loopClosureFrequency);
-            loop_closure_timer_ = rclcpp::create_timer(
-                this,
-                this->get_clock(),
-                std::chrono::duration_cast<std::chrono::nanoseconds>(loop_period),
-                std::bind(&LaserMappingNode::performLoopClosure, this)
-            );
-            RCLCPP_INFO(this->get_logger(), "Loop closure timer created with frequency: %f Hz", loopClosureFrequency);
+        frontend_thread_ = std::thread(&LaserMappingNode::frontendLoop, this);
+        if (factor_graph_en) {
+            backend_thread_ = std::thread(&LaserMappingNode::backendLoop, this);
         }
-        
+        if (factor_graph_en && loopClosureEnableFlag) {
+            loop_thread_ = std::thread(&LaserMappingNode::loopClosureLoop, this);
+            RCLCPP_INFO(this->get_logger(), "Loop closure thread started with frequency: %f Hz", loopClosureFrequency);
+        }
+
         RCLCPP_INFO(this->get_logger(), "Node init finished.");
     }
 
     ~LaserMappingNode()
     {
+        flg_exit = true;
+        sig_buffer.notify_all();
+        cv_backend.notify_all();
+        if (frontend_thread_.joinable()) frontend_thread_.join();
+        if (loop_thread_.joinable()) loop_thread_.join();
+        if (backend_thread_.joinable()) backend_thread_.join();
+        if (pcd_save_thread.joinable()) pcd_save_thread.join();
+
+        if (pcd_save_en) {
+            string pcd_path = string(ROOT_DIR) + "PCD/scans.pcd";
+            saveOptimizedMap(pcd_path);
+        }
+
         fout_out.close();
         fout_pre.close();
         fclose(fp);
+        write_keyframes_csv();
+        close_timing_logs();
     }
 
 // 和回环检测有关的函数
 private:
-    /* 计算当前帧与前一帧位姿变换，若变化太小则不设为关键帧 */
+    /* 计算当前帧与上一关键帧的前端位姿变换，若变化太小则不设为关键帧 */
     bool saveKeyframe()
     {
         // 保存初始帧
-        if (cloudKeyPoses3D->points.empty())
+        if (!has_last_frontend_kf_)
             return true;
-        // 前一帧位姿
-        Eigen::Affine3f pre_pose = pclPointToAffine3f(cloudKeyPoses6D->back());
+        // 前一关键帧的前端位姿
+        Eigen::Affine3f pre_pose = last_frontend_kf_pose_;
         // 当前帧位姿
         Eigen::Affine3f cur_pose = trans2Affine3f(transformTobeMapped);
 
@@ -1345,9 +1413,45 @@ private:
             abs(yaw) < surroundingkeyframeAddingAngleThreshold && 
             sqrt(x * x + y * y + z * z) < surroundingkeyframeAddingDistThreshold)
             return false;
-        // 记录关键帧的索引index
-        keyframe_to_original[cloudKeyPoses3D->points.size()] = ori_index;
         return true;
+    }
+
+    static gtsam::Pose3 poseFromState(const state_ikfom &s)
+    {
+        return gtsam::Pose3(gtsam::Rot3(s.rot.matrix()), gtsam::Point3(s.pos(0), s.pos(1), s.pos(2)));
+    }
+
+    // 前端：满足关键帧条件时，把位姿、协方差、点云写入队列
+    void maybeEnqueueKeyframe()
+    {
+        current_is_keyframe = 0;
+        if (!factor_graph_en)
+            return;
+        update_curpose(state_point);
+        if (!saveKeyframe())
+            return;
+
+        KeyFrame kf_msg;
+        kf_msg.id = next_keyframe_id_++;
+        kf_msg.time = lidar_end_time;
+        kf_msg.pose_odom = poseFromState(state_point);
+        kf_msg.cov = currentPoseCovarianceGtsam();
+        kf_msg.cloud.reset(new PointCloudXYZI());
+        pcl::copyPointCloud(*feats_undistort, *kf_msg.cloud);
+        kf_msg.T_b_lidar = Eigen::Isometry3d::Identity();
+        kf_msg.T_b_lidar.linear() = state_point.offset_R_L_I.matrix();
+        kf_msg.T_b_lidar.translation() = state_point.offset_T_L_I;
+        kf_msg.t_enqueue = steady_now_sec();
+
+        last_frontend_kf_pose_ = trans2Affine3f(transformTobeMapped);
+        has_last_frontend_kf_ = true;
+        current_is_keyframe = 1;
+
+        {
+            std::lock_guard<std::mutex> lock(mtx_kf_queue);
+            keyframe_queue.push_back(std::move(kf_msg));
+        }
+        cv_backend.notify_one();
     }
 
     //回环检测三大要素
@@ -1374,7 +1478,7 @@ private:
         for (int i = 0; i < (int)pointSearchIndLoop.size(); ++i)
         {
             int id = pointSearchIndLoop[i]; 
-            if (abs(copy_cloudKeyPoses6D->points[id].time - lidar_end_time) > historyKeyframeSearchTimeDiff)
+            if (abs(copy_cloudKeyPoses6D->points[id].time - copy_cloudKeyPoses6D->back().time) > historyKeyframeSearchTimeDiff)
             {
                 loopKeyPre = id;
                 break;
@@ -1394,17 +1498,17 @@ private:
         // 提取key索引的关键帧前后相邻若干帧的关键帧特征点集合
         nearKeyframes->clear();
         int cloudSize = copy_cloudKeyPoses6D->size();
-        auto surfcloud_keyframes_size = surfCloudKeyFrames.size();
+        auto surfcloud_keyframes_size = loop_surf_snapshot_.size();
         for (int i = -searchNum; i <= searchNum; ++i)
         {
             int keyNear = key + i;
             if (keyNear < 0 || keyNear >= cloudSize)
                 continue;
-            if (keyNear < 0 || keyNear >= surfcloud_keyframes_size)
+            if (keyNear < 0 || keyNear >= (int)surfcloud_keyframes_size)
                 continue;
             
             // 注意：cloudKeyPoses6D 存储的是 T_w_b , 而点云是lidar系下的，构建icp的submap时，需要通过外参数T_b_lidar 转换 , 参考pointBodyToWorld 的转换
-            *nearKeyframes += *transformPointCloud(surfCloudKeyFrames[keyNear], &copy_cloudKeyPoses6D->points[keyNear]);
+            *nearKeyframes += *transformPointCloud(loop_surf_snapshot_[keyNear], &copy_cloudKeyPoses6D->points[keyNear], loop_extrinsic_snapshot_[keyNear]);
         }
 
         if (nearKeyframes->empty())
@@ -1418,15 +1522,16 @@ private:
 
     void performLoopClosure()
     {
-        rclcpp::Time timeLaserInfoStamp = rclcpp::Time(lidar_end_time * 1e9); // TODO: 检查是不是需要转换为纳秒
-        string odometryFrame = "camera_init";
-
-        if (cloudKeyPoses3D->points.empty())
-            return;
-        
         mtx.lock();
+        if (cloudKeyPoses3D->points.empty())
+        {
+            mtx.unlock();
+            return;
+        }
         *copy_cloudKeyPoses3D = *cloudKeyPoses3D;
         *copy_cloudKeyPoses6D = *cloudKeyPoses6D;
+        loop_surf_snapshot_ = surfCloudKeyFrames;
+        loop_extrinsic_snapshot_ = keyframe_T_b_lidar;
         mtx.unlock();
 
         // 当前关键帧索引，候选闭环匹配帧索引
@@ -1461,14 +1566,18 @@ private:
         icp.setInputSource(cureKeyframeCloud);
         icp.setInputTarget(prevKeyframeCloud);
         pcl::PointCloud<PointType>::Ptr unused_result(new pcl::PointCloud<PointType>());
+        double icp_t0 = steady_now_sec();
         icp.align(*unused_result);
+        double icp_ms = (steady_now_sec() - icp_t0) * 1000.0;
 
         // 未收敛，或者匹配不够好
         if (icp.hasConverged() == false || icp.getFitnessScore() > historyKeyframeFitnessScore)
         {
             RCLCPP_INFO(this->get_logger(), "未收敛，或者匹配不够好");
+            if (timing_loop_fp) { fprintf(timing_loop_fp, "%d,%d,%.3f,0\n", loopKeyCur, loopKeyPre, icp_ms); fflush(timing_loop_fp); }
             return;
         }
+        if (timing_loop_fp) { fprintf(timing_loop_fp, "%d,%d,%.3f,1\n", loopKeyCur, loopKeyPre, icp_ms); fflush(timing_loop_fp); }
         
         std::cout << "icp success; icp fitness score " << icp.getFitnessScore() << endl;
 
@@ -1505,8 +1614,21 @@ private:
         loopPoseQueue.push_back(poseFrom.between(poseTo));
         loopNoiseQueue.push_back(constraintNoise);
         mtx.unlock();
+        cv_backend.notify_one();
 
-        loopIndexContainer[loopKeyCur] = loopKeyPre; // 使用hash map 存储回环对
+        loopIndexContainer[loopKeyCur] = loopKeyPre; // 使用hash map 存储回环对，仅回环线程访问
+    }
+
+    void loopClosureLoop()
+    {
+        const double period = (loopClosureFrequency > 1e-3) ? (1.0 / loopClosureFrequency) : 1.0;
+        while (!flg_exit)
+        {
+            performLoopClosure();
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(period);
+            while (!flg_exit && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
     }
 
 // 和图优化有关的函数
@@ -1546,89 +1668,75 @@ private:
                solver.eigenvectors().transpose();
     }
 
-    //添加激光里程计因子
-    void add_odom_factor()
+    // 添加激光里程计因子。相对位姿来自前端里程计，初值来自上一个关键帧的优化位姿。
+    void add_odom_factor(const KeyFrame &kf_in)
     {
-        if(cloudKeyPoses3D->points.empty())
+        if (cloudKeyPoses3D->points.empty())
         {
-            // 先验因子
-            gtsam::noiseModel::Diagonal::shared_ptr priorNoise = gtsam::noiseModel::Diagonal::Variances((gtsam::Vector(6) <<1e-12, 1e-12, 1e-12, 1e-12, 1e-12, 1e-12).finished()); // rad*rad, meter*meter   // indoor 1e-12, 1e-12, 1e-12, 1e-12, 1e-12, 1e-12    //  1e-2, 1e-2, M_PI*M_PI, 1e8, 1e8, 1e8
-            gtSAMgraph.add(gtsam::PriorFactor<gtsam::Pose3>(0, trans2gtsamPose(transformTobeMapped), priorNoise));
-            // 变量节点设置初值
-            initialEstimate.insert(0, trans2gtsamPose(transformTobeMapped));
+            gtsam::noiseModel::Diagonal::shared_ptr priorNoise = gtsam::noiseModel::Diagonal::Variances((gtsam::Vector(6) <<1e-12, 1e-12, 1e-12, 1e-12, 1e-12, 1e-12).finished());
+            gtSAMgraph.add(gtsam::PriorFactor<gtsam::Pose3>(0, kf_in.pose_odom, priorNoise));
+            initialEstimate.insert(0, kf_in.pose_odom);
         }
         else
         {
-            gtsam::Pose3 prevPose = pclPointTogtsamPose3(cloudKeyPoses6D->points.back());
-            gtsam::Pose3 currPose = trans2gtsamPose(transformTobeMapped);
+            gtsam::Pose3 prevOdom = keyframe_pose_odom.back();
             gtsam::Matrix66 jacobian_prev;
             gtsam::Matrix66 jacobian_curr;
-            const gtsam::Pose3 relative_pose = prevPose.between(currPose, jacobian_prev, jacobian_curr);
-            const Eigen::Matrix<double, 6, 6> covariance_curr = currentPoseCovarianceGtsam();
+            const gtsam::Pose3 relative_pose = prevOdom.between(kf_in.pose_odom, jacobian_prev, jacobian_curr);
             const Eigen::Matrix<double, 6, 6> covariance_rel = regularizePoseCovariance(
                 odom_cov_scale_ * (
                     jacobian_prev * last_kf_pose_cov_ * jacobian_prev.transpose() +
-                    jacobian_curr * covariance_curr * jacobian_curr.transpose()));
+                    jacobian_curr * kf_in.cov * jacobian_curr.transpose()));
             const auto odometryNoise = gtsam::noiseModel::Gaussian::Covariance(covariance_rel);
+            const int prev_id = static_cast<int>(cloudKeyPoses3D->size()) - 1;
+            gtsam::Pose3 prevOpt = isamCurrentEstimate.at<gtsam::Pose3>(prev_id);
             gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(
-                cloudKeyPoses3D->size() - 1, cloudKeyPoses3D->size(), relative_pose, odometryNoise));
-            initialEstimate.insert(cloudKeyPoses3D->size(), currPose);
-            RCLCPP_DEBUG(
-                this->get_logger(),
-                "odom factor keyframe %zu cov diag [%.3e %.3e %.3e %.3e %.3e %.3e]",
-                cloudKeyPoses3D->size(),
-                covariance_rel(0, 0), covariance_rel(1, 1), covariance_rel(2, 2),
-                covariance_rel(3, 3), covariance_rel(4, 4), covariance_rel(5, 5));
+                prev_id, prev_id + 1, relative_pose, odometryNoise));
+            initialEstimate.insert(prev_id + 1, prevOpt.compose(relative_pose));
         }
     }
 
     void add_loop_factor()
     {
+        std::lock_guard<std::mutex> lock(mtx);
         if (loopIndexQueue.empty())
             return;
 
-        // 验证三个队列大小一致性
         if (loopPoseQueue.size() != loopIndexQueue.size() || loopNoiseQueue.size() != loopIndexQueue.size()) {
             RCLCPP_ERROR(this->get_logger(), "Loop queue sizes are inconsistent!");
+            loopIndexQueue.clear();
+            loopPoseQueue.clear();
+            loopNoiseQueue.clear();
             return;
         }
 
         RCLCPP_INFO(this->get_logger(), "Adding Loop Constraints...");
 
-        // 闭环队列
         for (int i = 0; i < (int)loopIndexQueue.size(); ++i)
         {
-            // 闭环边对应两帧的索引
             int indexFrom = loopIndexQueue[i].first;
             int indexTo = loopIndexQueue[i].second;
-            // 闭环边的位姿变换
             gtsam::Pose3 poseBetween = loopPoseQueue[i];
             gtsam::noiseModel::Diagonal::shared_ptr noiseModelBetween = loopNoiseQueue[i];
             gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(indexFrom, indexTo, poseBetween, noiseModelBetween));
-            // 回环因子只加入了闭环边，没有加入节点，不需要初始化值
         }
 
         loopIndexQueue.clear();
         loopPoseQueue.clear();
         loopNoiseQueue.clear();
         aLoopIsClosed = true;
-
     }
 
-    void factor_optimization()
+    void processBackendKeyframe(const KeyFrame &kf_in)
     {
-        if (saveKeyframe() == false)
-            return;
-        
-        // RCLCPP_INFO(this->get_logger(), "Save keyframe...");
-        // 添加激光里程计因子
-        add_odom_factor();
-        // 保存 FAST-LIO2 当前位姿协方差，供下一条里程计边使用。不使用 ISAM2 边缘协方差。
-        last_kf_pose_cov_ = currentPoseCovarianceGtsam();
-        // 添加闭环因子
+        double queue_wait_ms = (steady_now_sec() - kf_in.t_enqueue) * 1000.0;
+        double opt_t0 = steady_now_sec();
+
+        add_odom_factor(kf_in);
+        last_kf_pose_cov_ = kf_in.cov;
         add_loop_factor();
-        
-        // 执行优化
+        int loop_added = aLoopIsClosed ? 1 : 0;
+
         isam->update(gtSAMgraph, initialEstimate);
         isam->update();
 
@@ -1640,27 +1748,19 @@ private:
             isam->update();
             isam->update();
         }
-        // update之后要清空一下保存的因子图，注：历史数据不会清掉，ISAM保存起来了
         gtSAMgraph.resize(0);
         initialEstimate.clear();
+        double optimize_ms = (steady_now_sec() - opt_t0) * 1000.0;
+
+        isamCurrentEstimate = isam->calculateEstimate();
+        gtsam::Pose3 latestEstimate = isamCurrentEstimate.at<gtsam::Pose3>(isamCurrentEstimate.size() - 1);
 
         PointType thisPose3D;
         PointTypePose thisPose6D;
-        gtsam::Pose3 latestEstimate;
-
-        // 优化结果
-        isamCurrentEstimate = isam->calculateEstimate();
-        // 当前帧位姿结果
-        latestEstimate = isamCurrentEstimate.at<gtsam::Pose3>(isamCurrentEstimate.size()-1);
-        // cloudKeyPoses3D加入当前帧位置
         thisPose3D.x = latestEstimate.translation().x();
         thisPose3D.y = latestEstimate.translation().y();
         thisPose3D.z = latestEstimate.translation().z();
-        // 索引
-        thisPose3D.intensity = cloudKeyPoses3D->size(); // 使用intensity作为该帧点云的index
-        cloudKeyPoses3D->push_back(thisPose3D); // 新关键帧放入队列中
-
-        // cloudKeyPoses6D加入当前帧位姿
+        thisPose3D.intensity = cloudKeyPoses3D->size();
         thisPose6D.x = thisPose3D.x;
         thisPose6D.y = thisPose3D.y;
         thisPose6D.z = thisPose3D.z;
@@ -1668,31 +1768,114 @@ private:
         thisPose6D.roll = latestEstimate.rotation().roll();
         thisPose6D.pitch = latestEstimate.rotation().pitch();
         thisPose6D.yaw = latestEstimate.rotation().yaw();
-        thisPose6D.time = lidar_end_time;
-        cloudKeyPoses6D->push_back(thisPose6D);
+        thisPose6D.time = kf_in.time;
 
-        // 位姿协方差
-        poseCovariance = isam->marginalCovariance(isamCurrentEstimate.size() - 1);
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            cloudKeyPoses3D->push_back(thisPose3D);
+            cloudKeyPoses6D->push_back(thisPose6D);
+            surfCloudKeyFrames.push_back(kf_in.cloud);
+            keyframe_T_b_lidar.push_back(kf_in.T_b_lidar);
+            keyframe_pose_odom.push_back(kf_in.pose_odom);
+        }
 
-        // ESKF状态和方差 更新
-        state_ikfom state_updated = kf.get_x(); // 获取cur_pose (还没修正)
-        Eigen::Vector3d pos(latestEstimate.translation().x(), latestEstimate.translation().y(), latestEstimate.translation().z());
-        Eigen::Quaterniond q = EulerToQuat(latestEstimate.rotation().roll(), latestEstimate.rotation().pitch(), latestEstimate.rotation().yaw());
+        if (timing_backend_fp)
+        {
+            fprintf(timing_backend_fp, "%d,%.3f,%.3f,0.000,%d\n", kf_in.id, queue_wait_ms, optimize_ms, loop_added);
+            fflush(timing_backend_fp);
+        }
 
-        // 更新状态量
-        state_updated.pos = pos;
-        state_updated.rot = q;
-        state_point = state_updated; // 对state_point进行更新，state_point可视化用到
-        kf.change_x(state_updated); //  对cur_pose 进行isam2优化后的修正
-        // 当前帧激光焦点、平面点，降采样集合
-        pcl::PointCloud<PointType>::Ptr thisSurfKeyFrame(new pcl::PointCloud<PointType>());
-        pcl::copyPointCloud(*feats_undistort, *thisSurfKeyFrame); // 存储关键帧,没有降采样的点云
+        updateSamPath(thisPose6D);
+        correctPoses();
+        updateMapOdom(latestEstimate, kf_in.pose_odom);
+        if (sam_path_en)
+            publish_sam_path(pubSamPath_, kf_in.time);
+    }
 
-        // 保存特征点降采样集合
-        surfCloudKeyFrames.push_back(thisSurfKeyFrame);
+    void updateMapOdom(const gtsam::Pose3 &pose_opt, const gtsam::Pose3 &pose_odom)
+    {
+        gtsam::Pose3 correction = pose_opt.compose(pose_odom.inverse());
+        std::lock_guard<std::mutex> lock(mtx_map_odom);
+        T_map_odom = correction;
+    }
 
-        updateSamPath(thisPose6D); // 可视化update后的path
-        
+    void publishMapOdom()
+    {
+        double stamp = frontend_latest_stamp.load();
+        if (stamp <= 0.0)
+            return;
+        gtsam::Pose3 correction;
+        {
+            std::lock_guard<std::mutex> lock(mtx_map_odom);
+            correction = T_map_odom;
+        }
+        geometry_msgs::msg::TransformStamped trans;
+        trans.header.stamp = get_ros_time(stamp);
+        trans.header.frame_id = map_frame;
+        trans.child_frame_id = odom_frame;
+        trans.transform.translation.x = correction.translation().x();
+        trans.transform.translation.y = correction.translation().y();
+        trans.transform.translation.z = correction.translation().z();
+        gtsam::Quaternion q = correction.rotation().toQuaternion();
+        trans.transform.rotation.w = q.w();
+        trans.transform.rotation.x = q.x();
+        trans.transform.rotation.y = q.y();
+        trans.transform.rotation.z = q.z();
+        tf_map_broadcaster_->sendTransform(trans);
+    }
+
+    void backendLoop()
+    {
+        while (true)
+        {
+            std::deque<KeyFrame> batch;
+            {
+                std::unique_lock<std::mutex> lock(mtx_kf_queue);
+                cv_backend.wait_for(lock, std::chrono::milliseconds(50), [] {
+                    return flg_exit.load() || !keyframe_queue.empty();
+                });
+                batch.swap(keyframe_queue);
+            }
+
+            for (const KeyFrame &kf_in : batch)
+                processBackendKeyframe(kf_in);
+
+            // 回环约束可能在没有新关键帧时到达，单独消化一次
+            if (batch.empty())
+            {
+                bool pending_loop = false;
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    pending_loop = !loopIndexQueue.empty();
+                }
+                if (pending_loop && !cloudKeyPoses3D->points.empty())
+                {
+                    add_loop_factor();
+                    if (aLoopIsClosed)
+                    {
+                        isam->update(gtSAMgraph, initialEstimate);
+                        for (int i = 0; i < 6; ++i) isam->update();
+                        gtSAMgraph.resize(0);
+                        initialEstimate.clear();
+                        isamCurrentEstimate = isam->calculateEstimate();
+                        correctPoses();
+                        gtsam::Pose3 latest = isamCurrentEstimate.at<gtsam::Pose3>(isamCurrentEstimate.size() - 1);
+                        updateMapOdom(latest, keyframe_pose_odom.back());
+                        if (sam_path_en)
+                            publish_sam_path(pubSamPath_, keyframe_pose_odom.empty() ? 0.0 : cloudKeyPoses6D->back().time);
+                    }
+                }
+            }
+
+            publishMapOdom();
+
+            if (flg_exit)
+            {
+                std::lock_guard<std::mutex> lock(mtx_kf_queue);
+                if (keyframe_queue.empty())
+                    break;
+            }
+        }
     }
 
     /* 将 state_ikfom 当前位姿赋给 transformTobeMapped */
@@ -1716,10 +1899,9 @@ private:
         if (aLoopIsClosed == true)
         {
             RCLCPP_INFO(this->get_logger(), "Correcting poses...");
-            // 清空里程计轨迹
             sam_path.poses.clear();
-            // 更新因子图中所有变量节点的位姿，也就是所有历史关键帧的位姿
             int numPoses = isamCurrentEstimate.size();
+            std::lock_guard<std::mutex> lock(mtx);
             for (int i = 0; i < numPoses; ++i)
             {
                 cloudKeyPoses3D -> points[i].x = isamCurrentEstimate.at<gtsam::Pose3>(i).translation().x();
@@ -1733,53 +1915,33 @@ private:
                 cloudKeyPoses6D -> points[i].pitch = isamCurrentEstimate.at<gtsam::Pose3>(i).rotation().pitch();
                 cloudKeyPoses6D -> points[i].yaw = isamCurrentEstimate.at<gtsam::Pose3>(i).rotation().yaw();
 
-                // 更新里程计轨迹
                 updateSamPath(cloudKeyPoses6D->points[i]);
-
             }
-            // 清空局部map， reconstruct  ikdtree submap
-            recontructIKdTree();
-            // ROS_INFO("ISMA2 Update");
             aLoopIsClosed = false;
         }
     }
 
-// 重构ikd树
 private:
-    // 将点云从激光雷达坐标系变换到世界坐标系，变换过程为：
-    pcl::PointCloud<PointType>::Ptr transformPointCloud(pcl::PointCloud<PointType>::Ptr cloudIn, PointTypePose *transformIn)
+    // 将点云从激光雷达坐标系变换到世界坐标系。T_b_lidar 由关键帧自带，不读前端 state_point。
+    pcl::PointCloud<PointType>::Ptr transformPointCloud(pcl::PointCloud<PointType>::Ptr cloudIn, PointTypePose *transformIn,
+                                                        const Eigen::Isometry3d &T_b_lidar)
     {
-        // 输入验证
         if (!cloudIn || cloudIn->empty() || !transformIn) {
-            // RCLCPP_WARN(this->get_logger(), "Invalid input to transformPointCloud");
             return pcl::PointCloud<PointType>::Ptr(new pcl::PointCloud<PointType>());
         }
 
-        // 创建输出点云并预分配内存
         pcl::PointCloud<PointType>::Ptr cloudOut(new pcl::PointCloud<PointType>());
         const int cloudSize = cloudIn->size();
         cloudOut->resize(cloudSize);
 
-        // 获取激光雷达到机器人体的外参变换矩阵
-        // T_b_lidar 表示从激光雷达坐标系到机器人体坐标系的变换
-        Eigen::Isometry3d T_b_lidar = Eigen::Isometry3d::Identity();
-        T_b_lidar.linear() = state_point.offset_R_L_I.matrix();      // 旋转部分
-        T_b_lidar.translation() = state_point.offset_T_L_I;          // 平移部分
-
-        // 构建世界坐标系到机器人体坐标系的变换矩阵
-        // transformIn 提供了位置(x,y,z)和姿态(roll,pitch,yaw)信息
         Eigen::Affine3f T_w_b_affine = pcl::getTransformation(
             transformIn->x, transformIn->y, transformIn->z,
             transformIn->roll, transformIn->pitch, transformIn->yaw
         );
         
-        // 转换为双精度的Isometry3d类型
         Eigen::Isometry3d T_w_b = Eigen::Isometry3d::Identity();
         T_w_b.matrix() = T_w_b_affine.matrix().cast<double>();
 
-        // 计算总变换矩阵：从激光雷达到世界坐标系的变换
-        // T_w_lidar = T_w_b * T_b_lidar
-        // 即：世界坐标系 = 体坐标系 * (体坐标系到激光雷达坐标系的逆变换)
         Eigen::Isometry3d T_w_lidar = T_w_b * T_b_lidar;
 
         // 使用OpenMP并行处理点云变换，提高计算效率
@@ -1807,62 +1969,56 @@ private:
         return cloudOut;
     }
 
-    /**
-     * @brief 重建IKD树，用于局部地图管理
-     * 
-     * 此函数根据当前关键帧周围的一定半径内查找关键帧，
-     * 并将这些关键帧的点云合并后重建IKD树，用于后续的地图匹配
-     */
-    void recontructIKdTree(){
-        if(recontructKdTree  &&  updateKdtreeCount >  0){
-            /*** if path is too large, the rvis will crash ***/
-            pcl::KdTreeFLANN<PointType>::Ptr kdtreeGlobalMapPoses(new pcl::KdTreeFLANN<PointType>());
-            pcl::PointCloud<PointType>::Ptr subMapKeyPoses(new pcl::PointCloud<PointType>());
-            pcl::PointCloud<PointType>::Ptr subMapKeyPosesDS(new pcl::PointCloud<PointType>());
-            pcl::PointCloud<PointType>::Ptr subMapKeyFrames(new pcl::PointCloud<PointType>());
-            pcl::PointCloud<PointType>::Ptr subMapKeyFramesDS(new pcl::PointCloud<PointType>());
-
-            // kdtree查找最近一帧关键帧相邻的关键帧集合
-            std::vector<int> pointSearchIndGlobalMap;
-            std::vector<float> pointSearchSqDisGlobalMap;
-            mtx.lock();
-            kdtreeGlobalMapPoses->setInputCloud(cloudKeyPoses3D);
-            kdtreeGlobalMapPoses->radiusSearch(cloudKeyPoses3D->back(), globalMapVisualizationSearchRadius, pointSearchIndGlobalMap, pointSearchSqDisGlobalMap, 0);
-            mtx.unlock();
-
-            for (int i = 0; i < (int)pointSearchIndGlobalMap.size(); ++i)
-                subMapKeyPoses->push_back(cloudKeyPoses3D->points[pointSearchIndGlobalMap[i]]);     //  subMap的pose集合
-            // 降采样
-            pcl::VoxelGrid<PointType> downSizeFilterSubMapKeyPoses;
-            downSizeFilterSubMapKeyPoses.setLeafSize(globalMapVisualizationPoseDensity, globalMapVisualizationPoseDensity, globalMapVisualizationPoseDensity); // for global map visualization
-            downSizeFilterSubMapKeyPoses.setInputCloud(subMapKeyPoses);
-            downSizeFilterSubMapKeyPoses.filter(*subMapKeyPosesDS);         //  subMap poses  downsample
-            // 提取局部相邻关键帧对应的特征点云，然后合并
-            for (int i = 0; i < (int)subMapKeyPosesDS->size(); ++i)
-            {
-                // 距离过大
-                if (pointDistance(subMapKeyPosesDS->points[i], cloudKeyPoses3D->back()) > globalMapVisualizationSearchRadius)
-                        continue;
-                int thisKeyInd = (int)subMapKeyPosesDS->points[i].intensity;
-                // *globalMapKeyFrames += *transformPointCloud(cornerCloudKeyFrames[thisKeyInd],  &cloudKeyPoses6D->points[thisKeyInd]);
-                *subMapKeyFrames += *transformPointCloud(surfCloudKeyFrames[thisKeyInd], &cloudKeyPoses6D->points[thisKeyInd]); //  fast_lio only use  surfCloud
-            }
-            // 降采样，发布
-            pcl::VoxelGrid<PointType> downSizeFilterGlobalMapKeyFrames;                                                                                   // for global map visualization
-            downSizeFilterGlobalMapKeyFrames.setLeafSize(globalMapVisualizationLeafSize, globalMapVisualizationLeafSize, globalMapVisualizationLeafSize); // for global map visualization
-            downSizeFilterGlobalMapKeyFrames.setInputCloud(subMapKeyFrames);
-            downSizeFilterGlobalMapKeyFrames.filter(*subMapKeyFramesDS);
-
-            // std::cout << "subMapKeyFramesDS sizes  =  "   << subMapKeyFramesDS->points.size()  << std::endl;
-            
-            ikdtree.reconstruct(subMapKeyFramesDS->points);
-            updateKdtreeCount = 0;
-            // ROS_INFO("Reconstructed  ikdtree ");
-            int featsFromMapNum = ikdtree.validnum();
-            kdtree_size_st = ikdtree.size();
-            // std::cout << "featsFromMapNum  =  "   << featsFromMapNum   <<  "\t" << " kdtree_size_st   =  "  <<  kdtree_size_st  << std::endl;
+    // 用后端最终优化位姿，把关键帧点云拼到 map 坐标系并写 PCD。
+    void saveOptimizedMap(const string &path)
+    {
+        pcl::PointCloud<PointTypePose>::Ptr poses(new pcl::PointCloud<PointTypePose>());
+        std::vector<pcl::PointCloud<PointType>::Ptr> clouds;
+        std::vector<Eigen::Isometry3d> extrinsics;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            *poses = *cloudKeyPoses6D;
+            clouds = surfCloudKeyFrames;
+            extrinsics = keyframe_T_b_lidar;
         }
-            updateKdtreeCount ++ ; 
+
+        pcl::PointCloud<PointType>::Ptr merged(new pcl::PointCloud<PointType>());
+        const size_t n = std::min(poses->size(), std::min(clouds.size(), extrinsics.size()));
+        for (size_t i = 0; i < n; ++i)
+            *merged += *transformPointCloud(clouds[i], &poses->points[i], extrinsics[i]);
+
+        pcl::PointCloud<PointType>::Ptr output = merged;
+        if (map_leaf_size > 0.0 && !merged->empty())
+        {
+            output.reset(new pcl::PointCloud<PointType>());
+            // 按 100 m 的 xy 分块降采样，避免整图 VoxelGrid 体素索引溢出
+            std::map<std::pair<int, int>, pcl::PointCloud<PointType>::Ptr> tiles;
+            for (const auto &pt : merged->points)
+            {
+                int ix = static_cast<int>(std::floor(pt.x / 100.0));
+                int iy = static_cast<int>(std::floor(pt.y / 100.0));
+                auto &tile = tiles[{ix, iy}];
+                if (!tile) tile.reset(new pcl::PointCloud<PointType>());
+                tile->push_back(pt);
+            }
+            pcl::VoxelGrid<PointType> voxel;
+            voxel.setLeafSize(map_leaf_size, map_leaf_size, map_leaf_size);
+            for (auto &kv : tiles)
+            {
+                pcl::PointCloud<PointType> filtered;
+                voxel.setInputCloud(kv.second);
+                voxel.filter(filtered);
+                *output += filtered;
+            }
+        }
+
+        std::filesystem::path out_path(path);
+        if (out_path.has_parent_path())
+            std::filesystem::create_directories(out_path.parent_path());
+        pcl::PCDWriter writer;
+        writer.writeBinary(path, *output);
+        RCLCPP_INFO(this->get_logger(), "Saved optimized map to %s (%zu points)",
+                    std::filesystem::absolute(out_path).string().c_str(), output->size());
     }
 
 // 和闭环检测有关的参数
@@ -1875,9 +2031,30 @@ private:
 
 
 private:
-    void timer_callback()
+    void frontendLoop()
     {
-        if(sync_packages(Measures))
+        while (!flg_exit)
+        {
+            {
+                std::unique_lock<std::mutex> lock(mtx_buffer);
+                sig_buffer.wait_for(lock, std::chrono::milliseconds(50));
+            }
+            while (!flg_exit)
+            {
+                bool synced = false;
+                {
+                    std::lock_guard<std::mutex> lock(mtx_buffer);
+                    synced = sync_packages(Measures);
+                }
+                if (!synced)
+                    break;
+                processSyncedScan();
+            }
+        }
+    }
+
+    void processSyncedScan()
+    {
         {
             if (flg_first_scan)
             {
@@ -1980,13 +2157,8 @@ private:
 
             double t_update_end = omp_get_wtime();
 
-            /*back end add rtk constrain*/
-            if (factor_graph_en)
-            {
-                update_curpose(state_point);   // 更新当前位姿
-                factor_optimization();
-                correctPoses();
-            }  
+            frontend_latest_stamp.store(lidar_end_time);
+            maybeEnqueueKeyframe();
 
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
@@ -1998,11 +2170,28 @@ private:
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath_);
-            if (sam_path_en)        publish_sam_path(pubSamPath_);
             if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
             if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
-            // if (map_pub_en) publish_map(pubLaserCloudMap_);
+            if (map_pub_en)
+            {
+                double now = steady_now_sec();
+                if (now - last_map_pub_time_ >= 1.0)
+                {
+                    publish_map(pubLaserCloudMap_);
+                    last_map_pub_time_ = now;
+                }
+            }
+
+            if (timing_frontend_fp)
+            {
+                double done = steady_now_sec();
+                fprintf(timing_frontend_fp, "%.6f,%.3f,%.3f,%d,0.000,%.6f,%.6f,%.6f\n",
+                        lidar_end_time, (done - t0) * 1000.0, (done - current_scan_arrival) * 1000.0,
+                        current_is_keyframe,
+                        state_point.pos(0), state_point.pos(1), state_point.pos(2));
+                fflush(timing_frontend_fp);
+            }
 
             /*** Debug variables ***/
             if (runtime_pos_log)
@@ -2036,25 +2225,32 @@ private:
         }
     }
 
-    void map_publish_callback()
-    {
-        if (map_pub_en) publish_map(pubLaserCloudMap_);
-    }
-
     void map_save_callback(std_srvs::srv::Trigger::Request::ConstSharedPtr req, std_srvs::srv::Trigger::Response::SharedPtr res)
     {
-        RCLCPP_INFO(this->get_logger(), "Saving map to %s...", map_file_path.c_str());
-        if (pcd_save_en)
-        {
-            save_to_pcd();
-            res->success = true;
-            res->message = "Map saved.";
-        }
-        else
+        (void)req;
+        if (!pcd_save_en)
         {
             res->success = false;
             res->message = "Map save disabled.";
+            return;
         }
+        if (pcd_saving.exchange(true))
+        {
+            res->success = false;
+            res->message = "Map save already in progress.";
+            return;
+        }
+        if (pcd_save_thread.joinable())
+            pcd_save_thread.join();
+
+        string path = map_file_path;
+        string abs_path = std::filesystem::absolute(path).string();
+        pcd_save_thread = std::thread([this, path]() {
+            saveOptimizedMap(path);
+            pcd_saving = false;
+        });
+        res->success = true;
+        res->message = "saving to " + abs_path;
     }
 
 private:
@@ -2070,11 +2266,20 @@ private:
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl_livox_;
 
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
-    rclcpp::TimerBase::SharedPtr timer_;
-    rclcpp::TimerBase::SharedPtr map_pub_timer_;
-    // 用来做回环检测的定时器
-    rclcpp::TimerBase::SharedPtr loop_closure_timer_;
+    std::unique_ptr<tf2_ros::TransformBroadcaster> tf_map_broadcaster_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr map_save_srv_;
+
+    std::thread frontend_thread_;
+    std::thread backend_thread_;
+    std::thread loop_thread_;
+
+    bool has_last_frontend_kf_ = false;
+    Eigen::Affine3f last_frontend_kf_pose_ = Eigen::Affine3f::Identity();
+    int next_keyframe_id_ = 0;
+    double last_map_pub_time_ = 0.0;
+
+    std::vector<pcl::PointCloud<PointType>::Ptr> loop_surf_snapshot_;
+    std::vector<Eigen::Isometry3d> loop_extrinsic_snapshot_;
 
     bool effect_pub_en = false, map_pub_en = false;
     int effect_feat_num = 0, frame_num = 0;
@@ -2096,17 +2301,6 @@ int main(int argc, char** argv)
 
     if (rclcpp::ok())
         rclcpp::shutdown();
-    /**************** save map ****************/
-    /* 1. make sure you have enough memories
-    /* 2. pcd save will largely influence the real-time performences **/
-    if (pcl_wait_save->size() > 0 && pcd_save_en)
-    {
-        string file_name = string("scans.pcd");
-        string all_points_dir(string(string(ROOT_DIR) + "PCD/") + file_name);
-        pcl::PCDWriter pcd_writer;
-        cout << "current scan saved to /PCD/" << file_name<<endl;
-        pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
-    }
 
     if (runtime_pos_log)
     {
